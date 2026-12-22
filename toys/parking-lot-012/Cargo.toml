@@ -41,3 +41,7 @@ path = "../parking-lot-cases/collection_locked.rs"
 [[bin]]
 name = "slot_locked"
 path = "../parking-lot-cases/slot_locked.rs"
+
+[[bin]]
+name = "returned_slot_locked"
+path = "../parking-lot-cases/returned_slot_locked.rs"

@@ -63,13 +63,14 @@ type LockGuardsBeforeCallSites = FxHashMap<(InstanceId, Location), LiveLockGuard
 
 // Follow the value through moves, borrows, containers, and call results. A type
 // comparison alone loses closures after Box<dyn Fn()> coercions.
-#[derive(Default)]
-struct ClosureValueFlow {
+struct ClosureValueFlow<'a, 'tcx> {
+    body: &'a Body<'tcx>,
+    tcx: TyCtxt<'tcx>,
     destination: Option<Local>,
     successors: FxHashMap<Local, FxHashSet<Local>>,
 }
 
-impl<'tcx> Visitor<'tcx> for ClosureValueFlow {
+impl<'tcx> Visitor<'tcx> for ClosureValueFlow<'_, 'tcx> {
     fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
         self.destination = Some(place.local);
         self.visit_rvalue(rvalue, location);
@@ -115,13 +116,32 @@ impl<'tcx> Visitor<'tcx> for ClosureValueFlow {
                 successors.insert(destination.local);
                 successors.extend(locals.iter().copied());
             }
+            if matches!(
+                destination.ty(self.body, self.tcx).ty.kind(),
+                rustc_middle::ty::Ref(..) | rustc_middle::ty::RawPtr(..)
+            ) {
+                // A returned borrow can be used to store into an input container.
+                self.successors
+                    .entry(destination.local)
+                    .or_default()
+                    .extend(locals);
+            }
         }
         self.super_terminator(terminator, location);
     }
 }
 
-fn closure_use_sites(body: &Body<'_>, closure: Local) -> BTreeSet<Location> {
-    let mut flow = ClosureValueFlow::default();
+fn closure_use_sites<'tcx>(
+    body: &Body<'tcx>,
+    closure: Local,
+    tcx: TyCtxt<'tcx>,
+) -> BTreeSet<Location> {
+    let mut flow = ClosureValueFlow {
+        body,
+        tcx,
+        destination: None,
+        successors: FxHashMap::default(),
+    };
     flow.visit_body(body);
     let mut aliases = FxHashSet::default();
     let mut worklist = VecDeque::from([closure]);
@@ -281,7 +301,7 @@ impl<'tcx> DeadlockDetector<'tcx> {
                                     }
                                 }
                             } else {
-                                for location in closure_use_sites(body, *closure_local) {
+                                for location in closure_use_sites(body, *closure_local, self.tcx) {
                                     if let Some(state) = states.get(&location) {
                                         closure_context.union_in_place(state.clone());
                                     }

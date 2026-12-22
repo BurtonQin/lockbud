@@ -30,6 +30,7 @@ expected = {
     "closure_locked": ('"DoubleLock"', "ParkingLotMutex(i32)"),
     "collection_locked": ('"DoubleLock"', "ParkingLotMutex(i32)"),
     "slot_locked": ('"DoubleLock"', "ParkingLotMutex(i32)"),
+    "returned_slot_locked": ('"DoubleLock"', "ParkingLotMutex(i32)"),
 }
 with tempfile.TemporaryDirectory(prefix="lockbud-parking-lot-") as target:
     env["CARGO_TARGET_DIR"] = target
