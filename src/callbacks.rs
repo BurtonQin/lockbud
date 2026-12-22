@@ -3,7 +3,6 @@
 extern crate rustc_driver;
 extern crate rustc_hir;
 
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use crate::analysis::pointsto::AliasAnalysis;
@@ -13,7 +12,7 @@ use log::{debug, warn};
 use rustc_driver::Compilation;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_interface::interface;
-use rustc_middle::mir::mono::MonoItem;
+use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::{Instance, TyCtxt, TypingEnv};
 
 use crate::analysis::callgraph::CallGraph;
@@ -27,7 +26,6 @@ use crate::options::OutputFormat;
 pub struct LockBudCallbacks<'a> {
     options: Options,
     file_name: String,
-    output_directory: PathBuf,
     test_run: bool,
     /// Set when this compilation produced at least one bug report. Shared
     /// with the driver entry point so it can turn detections into a
@@ -40,7 +38,6 @@ impl<'a> LockBudCallbacks<'a> {
         Self {
             options,
             file_name: String::new(),
-            output_directory: PathBuf::default(),
             test_run: false,
             found_bug,
         }
@@ -55,13 +52,6 @@ impl rustc_driver::Callbacks for LockBudCallbacks<'_> {
             debug!("in test only mode");
             // self.options.test_only = true;
         }
-        match &config.output_dir {
-            None => {
-                self.output_directory = std::env::temp_dir();
-                self.output_directory.pop();
-            }
-            Some(path_buf) => self.output_directory.push(path_buf.as_path()),
-        }
     }
     fn after_analysis(
         &mut self,
@@ -69,12 +59,7 @@ impl rustc_driver::Callbacks for LockBudCallbacks<'_> {
         tcx: TyCtxt<'_>,
     ) -> rustc_driver::Compilation {
         compiler.sess.dcx().abort_if_errors();
-        if self
-            .output_directory
-            .to_str()
-            .expect("valid string")
-            .contains("/build/")
-        {
+        if is_cargo_build_script(tcx.crate_name(LOCAL_CRATE).as_str()) {
             // No need to analyze a build script, but do generate code.
             return Compilation::Continue;
         }
@@ -242,6 +227,10 @@ impl LockBudCallbacks<'_> {
     }
 }
 
+fn is_cargo_build_script(crate_name: &str) -> bool {
+    crate_name.starts_with("build_script_") || crate_name.starts_with("metabuild_")
+}
+
 fn filter_std_reports(reports: Vec<Report>) -> Vec<Report> {
     reports
         .into_iter()
@@ -325,6 +314,21 @@ mod tests {
     use super::*;
     use crate::detector::atomic::report::AtomicityViolationDiagnosis;
     use crate::detector::report::ReportContent;
+
+    #[test]
+    fn cargo_build_scripts_include_custom_file_stems() {
+        for name in [
+            "build_script_build",
+            "build_script_builder",
+            "build_script_main",
+            "metabuild_example",
+        ] {
+            assert!(is_cargo_build_script(name), "{name}");
+        }
+        for name in ["mutex", "condvar", "kithara_platform"] {
+            assert!(!is_cargo_build_script(name), "{name}");
+        }
+    }
 
     #[test]
     fn test_report_stats() {

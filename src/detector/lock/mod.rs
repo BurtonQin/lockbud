@@ -7,6 +7,7 @@ use super::report::{Report, ReportContent};
 use report::DeadlockDiagnosis;
 
 use crate::analysis::callgraph::{CallGraph, CallGraphNode, InstanceId};
+use crate::analysis::defuse::{categorize, find_uses, DefUse};
 use crate::analysis::pointsto::{AliasAnalysis, AliasId, ApproximateAliasKind};
 use crate::interest::concurrency::condvar::{CondvarApi, ParkingLotCondvarApi, StdCondvarApi};
 use crate::interest::concurrency::lock::{
@@ -21,8 +22,10 @@ use petgraph::visit::{depth_first_search, Control, DfsEvent, EdgeRef, IntoNodeRe
 use petgraph::{Directed, Direction, Graph};
 
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::{
-    BasicBlock, Body, Local, Location, Operand, Place, Rvalue, StatementKind, TerminatorKind,
+    BasicBlock, Body, Local, Location, Operand, Place, Rvalue, StatementKind, Terminator,
+    TerminatorKind,
 };
 use rustc_middle::ty::{TyCtxt, TypingEnv};
 
@@ -57,6 +60,104 @@ impl LiveLockGuards {
 }
 
 type LockGuardsBeforeCallSites = FxHashMap<(InstanceId, Location), LiveLockGuards>;
+
+// Follow the value through moves, borrows, containers, and call results. A type
+// comparison alone loses closures after Box<dyn Fn()> coercions.
+struct ClosureValueFlow<'a, 'tcx> {
+    body: &'a Body<'tcx>,
+    tcx: TyCtxt<'tcx>,
+    destination: Option<Local>,
+    successors: FxHashMap<Local, FxHashSet<Local>>,
+}
+
+impl<'tcx> Visitor<'tcx> for ClosureValueFlow<'_, 'tcx> {
+    fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
+        self.destination = Some(place.local);
+        self.visit_rvalue(rvalue, location);
+        if let Rvalue::Ref(_, _, referent) | Rvalue::RawPtr(_, referent) = rvalue {
+            // Stores through a borrow update the value in its referent.
+            self.successors
+                .entry(place.local)
+                .or_default()
+                .insert(referent.local);
+        }
+        self.destination = None;
+    }
+
+    fn visit_local(&mut self, local: Local, context: PlaceContext, _location: Location) {
+        if let Some(destination) = self.destination {
+            if matches!(categorize(context), Some(DefUse::Use)) {
+                self.successors
+                    .entry(local)
+                    .or_default()
+                    .insert(destination);
+            }
+        }
+    }
+
+    fn visit_terminator(&mut self, terminator: &Terminator<'tcx>, location: Location) {
+        if let TerminatorKind::Call {
+            args,
+            func,
+            destination,
+            ..
+        } = &terminator.kind
+        {
+            let locals: Vec<_> = args
+                .iter()
+                .map(|arg| &arg.node)
+                .chain(std::iter::once(func))
+                .filter_map(|operand| operand.place().map(|place| place.local))
+                .collect();
+            // An opaque call may retain an argument in another argument's
+            // container, even when its return value is unit.
+            for source in &locals {
+                let successors = self.successors.entry(*source).or_default();
+                successors.insert(destination.local);
+                successors.extend(locals.iter().copied());
+            }
+            if matches!(
+                destination.ty(self.body, self.tcx).ty.kind(),
+                rustc_middle::ty::Ref(..) | rustc_middle::ty::RawPtr(..)
+            ) {
+                // A returned borrow can be used to store into an input container.
+                self.successors
+                    .entry(destination.local)
+                    .or_default()
+                    .extend(locals);
+            }
+        }
+        self.super_terminator(terminator, location);
+    }
+}
+
+fn closure_use_sites<'tcx>(
+    body: &Body<'tcx>,
+    closure: Local,
+    tcx: TyCtxt<'tcx>,
+) -> BTreeSet<Location> {
+    let mut flow = ClosureValueFlow {
+        body,
+        tcx,
+        destination: None,
+        successors: FxHashMap::default(),
+    };
+    flow.visit_body(body);
+    let mut aliases = FxHashSet::default();
+    let mut worklist = VecDeque::from([closure]);
+    while let Some(local) = worklist.pop_front() {
+        if !aliases.insert(local) {
+            continue;
+        }
+        if let Some(successors) = flow.successors.get(&local) {
+            worklist.extend(successors.iter().copied());
+        }
+    }
+    aliases
+        .into_iter()
+        .flat_map(|local| find_uses(body, local))
+        .collect()
+}
 
 /// Detect doublelock and conflictlock.
 pub struct DeadlockDetector<'tcx> {
@@ -179,8 +280,7 @@ impl<'tcx> DeadlockDetector<'tcx> {
                             None,
                         ) = callsite
                         {
-                            // A closure invoked on the same thread observes
-                            // every guard live in the caller; a closure
+                            // A closure observes guards live at its use sites; a closure
                             // spawned on another thread only owns the guards
                             // moved into its captures (#106).
                             let mut closure_context = LiveLockGuards::default();
@@ -201,8 +301,10 @@ impl<'tcx> DeadlockDetector<'tcx> {
                                     }
                                 }
                             } else {
-                                for state in states.values() {
-                                    closure_context.union_in_place(state.clone());
+                                for location in closure_use_sites(body, *closure_local, self.tcx) {
+                                    if let Some(state) = states.get(&location) {
+                                        closure_context.union_in_place(state.clone());
+                                    }
                                 }
                             }
                             let changed = contexts
@@ -250,7 +352,7 @@ impl<'tcx> DeadlockDetector<'tcx> {
         // Get lockguard info
         let mut info = FxHashMap::default();
         for (_, map) in lockguards.into_iter() {
-            info.extend(map.into_iter());
+            info.extend(map);
         }
 
         let mut reports = self.detect_deadlock(&info, callgraph, alias_analysis);
@@ -317,8 +419,8 @@ impl<'tcx> DeadlockDetector<'tcx> {
                 };
                 match condvar_api {
                     CondvarApi::Std(StdCondvarApi::Wait(_)) => {
-                        if let (Operand::Move(condvar_ref), Operand::Move(mutex_guard)) =
-                            (&args[0].node, &args[1].node)
+                        if let (Some(condvar_ref), Some(mutex_guard)) =
+                            (args[0].node.place(), args[1].node.place())
                         {
                             // callsite -> (&Condvar, MutexGuard)
                             std_wait.insert(
@@ -337,8 +439,8 @@ impl<'tcx> DeadlockDetector<'tcx> {
                         }
                     }
                     CondvarApi::ParkingLot(ParkingLotCondvarApi::Wait(_)) => {
-                        if let (Operand::Move(condvar_ref), Operand::Move(mutex_guard_ref)) =
-                            (&args[0].node, &args[1].node)
+                        if let (Some(condvar_ref), Some(mutex_guard_ref)) =
+                            (args[0].node.place(), args[1].node.place())
                         {
                             // callsite -> (&Condvar, &mut MutexGuard)
                             parking_lot_wait.insert(
@@ -357,7 +459,7 @@ impl<'tcx> DeadlockDetector<'tcx> {
                         }
                     }
                     CondvarApi::Std(StdCondvarApi::Notify(_)) => {
-                        if let Operand::Move(condvar_ref) = args[0].node {
+                        if let Some(condvar_ref) = args[0].node.place() {
                             // callsite -> &Condvar
                             std_notify.insert(
                                 (*caller_id, *loc, *callee_id),
@@ -369,7 +471,7 @@ impl<'tcx> DeadlockDetector<'tcx> {
                         }
                     }
                     CondvarApi::ParkingLot(ParkingLotCondvarApi::Notify(_)) => {
-                        if let Operand::Move(condvar_ref) = args[0].node {
+                        if let Some(condvar_ref) = args[0].node.place() {
                             // callsite -> &Condvar
                             parking_lot_notify.insert(
                                 (*caller_id, *loc, *callee_id),
@@ -620,7 +722,7 @@ impl<'tcx> DeadlockDetector<'tcx> {
         while let Some(loc) = worklist.pop_front() {
             let mut after = states[&loc].clone();
             let relation = Self::apply_gen_kill(&mut after, gen_map.get(&loc), kill_map.get(&loc));
-            self.lockguard_relations.extend(relation.into_iter());
+            self.lockguard_relations.extend(relation);
             let term_loc = body.terminator_loc(loc.block);
             if loc != term_loc {
                 // if not terminator

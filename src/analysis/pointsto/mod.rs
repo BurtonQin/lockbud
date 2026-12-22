@@ -17,8 +17,8 @@ use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::{
-    AggregateKind, Body, ConstOperand, Local, Location, Operand, Place, PlaceElem, PlaceRef,
-    ProjectionElem, Rvalue, Statement, StatementKind, Terminator, TerminatorKind,
+    AggregateKind, Body, Local, Location, Operand, Place, PlaceElem, PlaceRef, ProjectionElem,
+    Rvalue, Statement, StatementKind, Terminator, TerminatorKind,
 };
 
 use rustc_middle::mir::Const;
@@ -439,12 +439,14 @@ impl<'a, 'tcx> ConstraintGraphCollector<'a, 'tcx> {
         // For compatibility, I create new places: _x[0], _x[1], ...
         // and add constraints for _x[0] = fields[0], _x[1] = fields[1], ...
         // Note that creating new places with mk_place_field is a hack. I need to check it against large projects.
-        if let Rvalue::Aggregate(box AggregateKind::Closure(_def_id, _args), fields) = rvalue {
-            for (idx, operand) in fields.iter_enumerated() {
-                if let Some(rhs) = operand.place() {
-                    let op_ty = operand.ty(&self.body.local_decls, self.tcx);
-                    let lhs = self.tcx.mk_place_field(*place, idx, op_ty);
-                    self.graph.add_copy(lhs.as_ref(), rhs.as_ref());
+        if let Rvalue::Aggregate(kind, fields) = rvalue {
+            if let AggregateKind::Closure(..) = kind.as_ref() {
+                for (idx, operand) in fields.iter_enumerated() {
+                    if let Some(rhs) = operand.place() {
+                        let op_ty = operand.ty(&self.body.local_decls, self.tcx);
+                        let lhs = self.tcx.mk_place_field(*place, idx, op_ty);
+                        self.graph.add_copy(lhs.as_ref(), rhs.as_ref());
+                    }
                 }
             }
         }
@@ -497,18 +499,14 @@ impl<'a, 'tcx> ConstraintGraphCollector<'a, 'tcx> {
             Operand::Move(place) | Operand::Copy(place) => {
                 Some(AccessPattern::Direct(place.as_ref()))
             }
-            Operand::Constant(box ConstOperand {
-                span: _,
-                user_ty: _,
-                const_,
-            }) => Some(AccessPattern::Constant(*const_)),
+            Operand::Constant(constant) => Some(AccessPattern::Constant(constant.const_)),
             Operand::RuntimeChecks(_) => None,
         }
     }
 
     fn process_rvalue(rvalue: &Rvalue<'tcx>) -> Vec<Option<AccessPattern<'tcx>>> {
         match rvalue {
-            Rvalue::Use(operand) | Rvalue::Repeat(operand, _) | Rvalue::Cast(_, operand, _) => {
+            Rvalue::Use(operand, _) | Rvalue::Repeat(operand, _) | Rvalue::Cast(_, operand, _) => {
                 vec![Self::process_operand(operand)]
             }
             // Regard `p = &*q` as `p = q`
@@ -577,14 +575,14 @@ impl<'a, 'tcx> ConstraintGraphCollector<'a, 'tcx> {
 impl<'tcx> Visitor<'tcx> for ConstraintGraphCollector<'_, 'tcx> {
     fn visit_statement(&mut self, statement: &Statement<'tcx>, _location: Location) {
         match &statement.kind {
-            StatementKind::Assign(box (place, rvalue)) => {
+            StatementKind::Assign(assignment) => {
+                let (place, rvalue) = assignment.as_ref();
                 self.process_assignment(place, rvalue);
             }
             StatementKind::FakeRead(_)
             | StatementKind::SetDiscriminant { .. }
             | StatementKind::StorageLive(_)
             | StatementKind::StorageDead(_)
-            | StatementKind::Retag(_, _)
             | StatementKind::AscribeUserType(_, _)
             | StatementKind::Coverage(_)
             | StatementKind::Nop
@@ -620,6 +618,7 @@ impl<'tcx> Visitor<'tcx> for ConstraintGraphCollector<'_, 'tcx> {
                 (&[Operand::Move(arg)], dest) | (&[Operand::Copy(arg)], dest) => {
                     let func_ty = func.ty(self.body, self.tcx);
                     if let TyKind::FnDef(def_id, substs) = func_ty.kind() {
+                        let substs = self.tcx.instantiate_bound_regions_with_erased(*substs);
                         if ownership::is_arc_or_rc_clone(*def_id, substs, self.tcx)
                             || ownership::is_ptr_read(*def_id, self.tcx)
                         {
@@ -645,6 +644,7 @@ impl<'tcx> Visitor<'tcx> for ConstraintGraphCollector<'_, 'tcx> {
                 | (&[Operand::Move(arg0), Operand::Move(arg1), Operand::Copy(_arg2)], _dest) => {
                     let func_ty = func.ty(self.body, self.tcx);
                     if let TyKind::FnDef(def_id, list) = func_ty.kind() {
+                        let list = self.tcx.instantiate_bound_regions_with_erased(*list);
                         if is_atomic_ptr_store(*def_id, list, self.tcx) {
                             // AtomicPtr::store(arg0, arg1, ord) equals to arg0 = call(arg1)
                             self.process_call_arg_dest(arg1.as_ref(), arg0.as_ref())
