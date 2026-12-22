@@ -37,6 +37,13 @@ See the `toys/` directory for small crates that exercise each detector
 (`inter`, `intra`, `panic`, `use-after-free`, `atomic-violation`, ...). When you
 change detector behavior, run the relevant toys before and after your change.
 
+Run `python3 toys/check-parking-lot.py target/debug/lockbud` after `cargo build`
+to check both parking_lot 0.12 and 0.13. The fixtures require typed Mutex,
+RwLock, and Condvar findings, plus clean cases for each version. Callback cases
+cover safe registration before a lock and real calls under a lock, including
+boxed closures, collection storage, and borrowed slots. The harness
+uses a fresh target directory so cached builds cannot hide missing reports.
+
 ## Commit message convention
 
 We follow [Conventional Commits](https://www.conventionalcommits.org/):

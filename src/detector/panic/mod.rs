@@ -204,9 +204,10 @@ impl<'tcx> Visitor<'tcx> for PanicFinder<'tcx> {
             let func_ty = self.instance.instantiate_mir_and_normalize_erasing_regions(
                 self.tcx,
                 ty::TypingEnv::fully_monomorphized(),
-                EarlyBinder::bind(func_ty),
+                EarlyBinder::bind(self.tcx, func_ty),
             );
             if let TyKind::FnDef(def_id, subst_ref) = func_ty.kind() {
+                let subst_ref = self.tcx.instantiate_bound_regions_with_erased(*subst_ref);
                 if let Some(callee_instance) = Instance::try_resolve(
                     self.tcx,
                     ty::TypingEnv::fully_monomorphized(),

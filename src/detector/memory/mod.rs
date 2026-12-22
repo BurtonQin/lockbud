@@ -49,7 +49,7 @@ fn resolve_moved_in_arg<'tcx>(body: &Body<'tcx>, place: &Place<'tcx>) -> Place<'
                 if let StatementKind::Assign(boxed) = &statement.kind {
                     let (dest, rvalue) = &**boxed;
                     if dest.as_ref() == current.as_ref() {
-                        if let Rvalue::Use(Operand::Move(src)) = rvalue {
+                        if let Rvalue::Use(Operand::Move(src), _) = rvalue {
                             if src.projection.is_empty() && src.local != current.local {
                                 next = Some(*src);
                             }
@@ -246,11 +246,10 @@ fn collect_moves_in_rvalue<'tcx>(
     moves: &mut FxHashMap<Local, Vec<Location>>,
 ) {
     let operands: Vec<&Operand<'tcx>> = match rvalue {
-        Rvalue::Use(op)
+        Rvalue::Use(op, _)
         | Rvalue::Repeat(op, _)
         | Rvalue::UnaryOp(_, op)
-        | Rvalue::Cast(_, op, _)
-        | Rvalue::ShallowInitBox(op, _) => vec![op],
+        | Rvalue::Cast(_, op, _) => vec![op],
         Rvalue::BinaryOp(_, pair) => vec![&pair.0, &pair.1],
         Rvalue::Aggregate(_, ops) => ops.iter().collect(),
         _ => vec![],

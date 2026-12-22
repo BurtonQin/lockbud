@@ -60,6 +60,9 @@ jobs:
             exit 1
           fi
 
+      - name: Check both parking_lot generations
+        run: python3 toys/check-parking-lot.py target/release/lockbud
+
   toolchain-docs:
     name: README toolchain version in sync
     runs-on: ubuntu-latest

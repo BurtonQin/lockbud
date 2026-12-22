@@ -1,0 +1,43 @@
+[package]
+name = "parking-lot-013"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+parking_lot = "=0.13.0"
+
+[[bin]]
+name = "mutex"
+path = "../parking-lot-cases/mutex.rs"
+
+[[bin]]
+name = "rwlock"
+path = "../parking-lot-cases/rwlock.rs"
+
+[[bin]]
+name = "condvar"
+path = "../parking-lot-cases/condvar.rs"
+
+[[bin]]
+name = "clean"
+path = "../parking-lot-cases/clean.rs"
+
+[[bin]]
+name = "callback_clean"
+path = "../parking-lot-cases/callback_clean.rs"
+
+[[bin]]
+name = "callback_locked"
+path = "../parking-lot-cases/callback_locked.rs"
+
+[[bin]]
+name = "closure_locked"
+path = "../parking-lot-cases/closure_locked.rs"
+
+[[bin]]
+name = "collection_locked"
+path = "../parking-lot-cases/collection_locked.rs"
+
+[[bin]]
+name = "slot_locked"
+path = "../parking-lot-cases/slot_locked.rs"

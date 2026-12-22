@@ -4,7 +4,7 @@
 //! 2. std::Condvar::notify.*(&Condvar)
 //! 3. parking_lot::Condvar::wait.*(&Condvar, &mut MutexGuard,.*)
 //! 4. parking_lot::Condvar::notify.*(&Condvar)
-use rustc_middle::ty::{Instance, TyCtxt};
+use rustc_middle::ty::{self, Instance, TyCtxt};
 
 #[derive(Clone, Copy, Debug)]
 pub enum CondvarApi {
@@ -37,32 +37,41 @@ impl CondvarApi {
                 return None;
             };
             Some(CondvarApi::Std(std_condvar_api))
-        } else if path.starts_with(parking_lot_condvar) {
-            let tail = &path.as_bytes()[parking_lot_condvar.len()..];
-            let parking_lot_condvar_api = if tail.starts_with("wait::".as_bytes()) {
-                ParkingLotCondvarApi::Wait(ParkingLotWait::Wait)
-            } else if tail.starts_with("wait_for::".as_bytes()) {
-                ParkingLotCondvarApi::Wait(ParkingLotWait::WaitFor)
-            } else if tail.starts_with("wait_until::".as_bytes()) {
-                ParkingLotCondvarApi::Wait(ParkingLotWait::WaitUntil)
-            } else if tail.starts_with("wait_while::".as_bytes()) {
-                ParkingLotCondvarApi::Wait(ParkingLotWait::WaitWhile)
-            } else if tail.starts_with("wait_while_for::".as_bytes()) {
-                ParkingLotCondvarApi::Wait(ParkingLotWait::WaitWhileFor)
-            } else if tail.starts_with("wait_while_until::".as_bytes()) {
-                ParkingLotCondvarApi::Wait(ParkingLotWait::WaitWhileUntil)
-            } else if tail == "notify_all".as_bytes() {
-                ParkingLotCondvarApi::Notify(ParkingLotNotify::NotifyAll)
-            } else if tail == "notify_one".as_bytes() {
-                ParkingLotCondvarApi::Notify(ParkingLotNotify::NotifyOne)
-            } else {
-                return None;
+        } else if path.starts_with(parking_lot_condvar) || is_lock_api_condvar(instance, tcx) {
+            let method = tcx.item_name(instance.def_id());
+            let parking_lot_condvar_api = match method.as_str() {
+                "wait" => ParkingLotCondvarApi::Wait(ParkingLotWait::Wait),
+                "wait_for" => ParkingLotCondvarApi::Wait(ParkingLotWait::WaitFor),
+                "wait_until" => ParkingLotCondvarApi::Wait(ParkingLotWait::WaitUntil),
+                "wait_while" => ParkingLotCondvarApi::Wait(ParkingLotWait::WaitWhile),
+                "wait_while_for" => ParkingLotCondvarApi::Wait(ParkingLotWait::WaitWhileFor),
+                "wait_while_until" => ParkingLotCondvarApi::Wait(ParkingLotWait::WaitWhileUntil),
+                "notify_all" => ParkingLotCondvarApi::Notify(ParkingLotNotify::NotifyAll),
+                "notify_one" => ParkingLotCondvarApi::Notify(ParkingLotNotify::NotifyOne),
+                _ => return None,
             };
             Some(CondvarApi::ParkingLot(parking_lot_condvar_api))
         } else {
             None
         }
     }
+}
+
+// Since parking_lot 0.13, Condvar methods belong to the generic lock_api type.
+// Identify its defining crate and ADT rather than its printed generic arguments.
+fn is_lock_api_condvar<'tcx>(instance: &Instance<'tcx>, tcx: TyCtxt<'tcx>) -> bool {
+    let Some(impl_id) = tcx.impl_of_assoc(instance.def_id()) else {
+        return false;
+    };
+    let self_ty = tcx.normalize_erasing_regions(
+        ty::TypingEnv::fully_monomorphized(),
+        tcx.type_of(impl_id).instantiate(tcx, instance.args),
+    );
+    let ty::Adt(adt, _) = self_ty.kind() else {
+        return false;
+    };
+    tcx.crate_name(adt.did().krate).as_str() == "lock_api"
+        && tcx.item_name(adt.did()).as_str() == "Condvar"
 }
 
 #[allow(dead_code)]
