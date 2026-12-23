@@ -1030,47 +1030,97 @@ impl<'a, 'tcx> AliasAnalysis<'a, 'tcx> {
             }
         }
         // 4. Callee-param linkage: if node2 traces back to a parameter of
-        // instance2 and instance2 is called by instance1, then node2 may
-        // alias node1 when the corresponding argument at a callsite aliases
-        // node1. e.g. `read_block(read_scoped, &rw1)` with `*lock.write()`
-        // inside `read_block`: the write guard derives from the `lock`
-        // parameter whose argument is the very lock the caller's read guard
-        // holds (#105).
-        let param_locals = param_locals_derived_from(node2.clone(), body2, &points_to_map2);
-        if !param_locals.is_empty() {
-            let caller_id = self.callgraph.instance_to_index(instance1);
-            let callee_id = self.callgraph.instance_to_index(instance2);
-            if let (Some(caller_id), Some(callee_id)) = (caller_id, callee_id) {
-                if let Some(callsites) = self.callgraph.callsites(caller_id, callee_id) {
-                    for callsite in callsites {
-                        let Some(loc) = callsite.location() else {
+        // instance2 and instance1 calls instance2, directly or through other
+        // functions, then node2 may alias node1 when the corresponding
+        // argument at instance1's callsite aliases node1. e.g.
+        // `read_block(read_scoped, &rw1)` with `*lock.write()` inside
+        // `read_block`: the write guard derives from the `lock` parameter
+        // whose argument is the very lock the caller's read guard holds
+        // (#105).
+        if self.param_linked_to_caller(instance1, node1, instance2, node2) {
+            // The extra indirection through the callee's parameter costs
+            // precision.
+            return Some(ApproximateAliasKind::Possibly);
+        }
+        Some(ApproximateAliasKind::Unlikely)
+    }
+
+    /// Walk from `callee` up its callers, following the arguments passed to
+    /// the parameters that `callee_node` derives from, until `caller` is
+    /// reached. Return true if an argument at one of `caller`'s callsites
+    /// aliases `caller_node`.
+    fn param_linked_to_caller(
+        &mut self,
+        caller: &Instance<'tcx>,
+        caller_node: &ConstraintNode<'tcx>,
+        callee: &Instance<'tcx>,
+        callee_node: &ConstraintNode<'tcx>,
+    ) -> bool {
+        let callgraph = self.callgraph;
+        let (Some(caller_id), Some(callee_id)) = (
+            callgraph.instance_to_index(caller),
+            callgraph.instance_to_index(callee),
+        ) else {
+            return false;
+        };
+        let mut worklist = vec![(callee_id, callee_node.clone())];
+        // Parameters already followed, so that recursion terminates.
+        let mut visited = FxHashSet::default();
+        while let Some((id, node)) = worklist.pop() {
+            let Some(instance) = callgraph.index_to_instance(id).map(CallGraphNode::instance)
+            else {
+                continue;
+            };
+            let body = self.tcx.instance_mir(instance.def);
+            let points_to_map = self.get_or_insert_pts(instance.def_id(), body);
+            let mut param_locals = param_locals_derived_from(node, body, points_to_map);
+            param_locals.retain(|local| visited.insert((id, *local)));
+            if param_locals.is_empty() {
+                continue;
+            }
+            for parent_id in callgraph.callers(id) {
+                let Some(parent) = callgraph
+                    .index_to_instance(parent_id)
+                    .map(CallGraphNode::instance)
+                else {
+                    continue;
+                };
+                // Only walk through functions of the analyzed crate.
+                if !parent.def_id().is_local() {
+                    continue;
+                }
+                let parent_body = self.tcx.instance_mir(parent.def);
+                for callsite in callgraph.callsites(parent_id, id).unwrap_or_default() {
+                    let Some(loc) = callsite.location() else {
+                        continue;
+                    };
+                    let TerminatorKind::Call { args, .. } =
+                        &parent_body[loc.block].terminator().kind
+                    else {
+                        continue;
+                    };
+                    for (pos, arg) in args.iter().enumerate() {
+                        // MIR locals 1..=arg_count are the parameters, in
+                        // argument order.
+                        if !param_locals.contains(&Local::from_usize(pos + 1)) {
+                            continue;
+                        }
+                        let Some(arg_place) = arg.node.place() else {
                             continue;
                         };
-                        let TerminatorKind::Call { args, .. } = &body1[loc.block].terminator().kind
-                        else {
+                        let arg_node = ConstraintNode::Place(arg_place.as_ref());
+                        if parent_id != caller_id {
+                            worklist.push((parent_id, arg_node));
                             continue;
-                        };
-                        for (pos, arg) in args.iter().enumerate() {
-                            // MIR locals 1..=arg_count are the parameters, in
-                            // argument order.
-                            if !param_locals.contains(&Local::from_usize(pos + 1)) {
-                                continue;
-                            }
-                            let Some(arg_place) = arg.node.place() else {
-                                continue;
-                            };
-                            let arg_node = ConstraintNode::Place(arg_place.as_ref());
-                            for (query1, query2) in
-                                [(node1.clone(), arg_node.clone()), (arg_node, node1.clone())]
+                        }
+                        for (query1, query2) in [
+                            (caller_node.clone(), arg_node.clone()),
+                            (arg_node, caller_node.clone()),
+                        ] {
+                            if let Some(alias_kind) = self.intraproc_alias(caller, &query1, &query2)
                             {
-                                if let Some(alias_kind) =
-                                    self.intraproc_alias(instance1, &query1, &query2)
-                                {
-                                    if alias_kind > ApproximateAliasKind::Unlikely {
-                                        // The extra indirection through the
-                                        // callee's parameter costs precision.
-                                        return Some(ApproximateAliasKind::Possibly);
-                                    }
+                                if alias_kind > ApproximateAliasKind::Unlikely {
+                                    return true;
                                 }
                             }
                         }
@@ -1078,7 +1128,7 @@ impl<'a, 'tcx> AliasAnalysis<'a, 'tcx> {
                 }
             }
         }
-        Some(ApproximateAliasKind::Unlikely)
+        false
     }
 
     fn closure_defsite_upvars(
