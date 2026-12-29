@@ -917,6 +917,27 @@ impl<'a, 'tcx> AliasAnalysis<'a, 'tcx> {
         }
     }
 
+    /// Compare a caller-side lock place with a callee binding (argument
+    /// place or captured upvar field at a closure def site).
+    fn alias_via_caller_binding(
+        &mut self,
+        caller: &Instance<'tcx>,
+        caller_node: &ConstraintNode<'tcx>,
+        binding: &ConstraintNode<'tcx>,
+    ) -> Option<ApproximateAliasKind> {
+        for (query1, query2) in [
+            (caller_node.clone(), binding.clone()),
+            (binding.clone(), caller_node.clone()),
+        ] {
+            if let Some(alias_kind) = self.intraproc_alias(caller, &query1, &query2) {
+                if alias_kind > ApproximateAliasKind::Unlikely {
+                    return Some(ApproximateAliasKind::Possibly);
+                }
+            }
+        }
+        None
+    }
+
     /// Check alias of p1 and p2 if they are from different fn.
     /// To avoid interproc analysis, we use heuristic assumption:
     /// p1 and p2 alias if:
@@ -1043,34 +1064,43 @@ impl<'a, 'tcx> AliasAnalysis<'a, 'tcx> {
             if let (Some(caller_id), Some(callee_id)) = (caller_id, callee_id) {
                 if let Some(callsites) = self.callgraph.callsites(caller_id, callee_id) {
                     for callsite in callsites {
-                        let Some(loc) = callsite.location() else {
-                            continue;
-                        };
-                        let TerminatorKind::Call { args, .. } = &body1[loc.block].terminator().kind
-                        else {
-                            continue;
-                        };
-                        for (pos, arg) in args.iter().enumerate() {
-                            // MIR locals 1..=arg_count are the parameters, in
-                            // argument order.
-                            if !param_locals.contains(&Local::from_usize(pos + 1)) {
-                                continue;
-                            }
-                            let Some(arg_place) = arg.node.place() else {
+                        if let Some(loc) = callsite.location() {
+                            let TerminatorKind::Call { args, .. } =
+                                &body1[loc.block].terminator().kind
+                            else {
                                 continue;
                             };
-                            let arg_node = ConstraintNode::Place(arg_place.as_ref());
-                            for (query1, query2) in
-                                [(node1.clone(), arg_node.clone()), (arg_node, node1.clone())]
-                            {
+                            for (pos, arg) in args.iter().enumerate() {
+                                // MIR locals 1..=arg_count are the parameters, in
+                                // argument order.
+                                if !param_locals.contains(&Local::from_usize(pos + 1)) {
+                                    continue;
+                                }
+                                let Some(arg_place) = arg.node.place() else {
+                                    continue;
+                                };
+                                let arg_node = ConstraintNode::Place(arg_place.as_ref());
                                 if let Some(alias_kind) =
-                                    self.intraproc_alias(instance1, &query1, &query2)
+                                    self.alias_via_caller_binding(instance1, &node1, &arg_node)
                                 {
-                                    if alias_kind > ApproximateAliasKind::Unlikely {
-                                        // The extra indirection through the
-                                        // callee's parameter costs precision.
-                                        return Some(ApproximateAliasKind::Possibly);
-                                    }
+                                    return Some(alias_kind);
+                                }
+                            }
+                        } else if let CallSiteLocation::ClosureDef(closure_local, _) = callsite {
+                            for param_local in &param_locals {
+                                let Some(upvar_place) = closure_upvar_place_at_defsite(
+                                    self.tcx,
+                                    body1,
+                                    closure_local,
+                                    *param_local,
+                                ) else {
+                                    continue;
+                                };
+                                let upvar_node = ConstraintNode::Place(upvar_place.as_ref());
+                                if let Some(alias_kind) =
+                                    self.alias_via_caller_binding(instance1, &node1, &upvar_node)
+                                {
+                                    return Some(alias_kind);
                                 }
                             }
                         }
@@ -1086,7 +1116,7 @@ impl<'a, 'tcx> AliasAnalysis<'a, 'tcx> {
         closure: &'a Instance<'tcx>,
         path: &PointsToPath<'tcx>,
     ) -> Option<Vec<(&'a Instance<'tcx>, ConstraintNode<'tcx>)>> {
-        let projection = closure_defsite_projection(path, self.tcx)?;
+        let projection = closure_defsite_projection(path, self.tcx);
         let def_inst_args = closure_defsite_args(closure, self.callgraph);
         let def_inst_upvars = def_inst_args
             .into_iter()
@@ -1258,6 +1288,23 @@ fn point_to_same_type_param<'tcx>(
     })
 }
 
+/// Map a closure MIR parameter (its upvar local) to the corresponding field
+/// of the closure value at its definition site in the enclosing function.
+fn closure_upvar_place_at_defsite<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    closure_local: Local,
+    param_local: Local,
+) -> Option<Place<'tcx>> {
+    let TyKind::Closure(_, substs) = body.local_decls[closure_local].ty.kind() else {
+        return None;
+    };
+    let idx = param_local.as_usize().checked_sub(1)?;
+    let upvar_tys = substs.as_closure().upvar_tys();
+    let field_ty = upvar_tys.get(idx)?;
+    Some(tcx.mk_place_field(Place::from(closure_local), idx.into(), *field_ty))
+}
+
 /// Closure's defsites and the corresponding args
 fn closure_defsite_args<'a, 'b: 'a, 'tcx>(
     closure_inst: &'b Instance<'tcx>,
@@ -1289,16 +1336,15 @@ type PointsToPath<'tcx> = Vec<(&'tcx [PlaceElem<'tcx>], ConstraintNode<'tcx>)>;
 fn closure_defsite_projection<'tcx>(
     path: &PointsToPath<'tcx>,
     tcx: TyCtxt<'tcx>,
-) -> Option<&'tcx [PlaceElem<'tcx>]> {
+) -> &'tcx [PlaceElem<'tcx>] {
     let mut projection = Vec::new();
     for (segment, _) in path.iter().rev() {
         projection.extend_from_slice(segment);
     }
-    if projection.is_empty() {
-        None
-    } else {
-        Some(tcx.mk_place_elems(&projection))
-    }
+    // A capture of a whole local (no field path), e.g. `let bump = || m.lock()`,
+    // still maps the closure's upvar parameter to `closure_local` at the def
+    // site with an empty projection (#175).
+    tcx.mk_place_elems(&projection)
 }
 
 /// Find the points-to paths from the given node to the closure parameters (upvar).
